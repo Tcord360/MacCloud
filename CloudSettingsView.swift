@@ -196,6 +196,9 @@ private struct AddDriveSheet: View {
                 }
             }
             .formStyle(.grouped)
+            // Grouped forms right-align text fields, which hides a space typed at the end of a
+            // name until the next letter. Left-aligned fields show it straight away.
+            .multilineTextAlignment(.leading)
 
             HStack {
                 Spacer()
