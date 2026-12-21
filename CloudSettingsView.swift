@@ -152,30 +152,53 @@ private struct AddDriveSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Form {
-                Picker("Service", selection: $provider) {
-                    ForEach(CloudProvider.allCases) { Text($0.label).tag($0) }
-                }
-                .onChange(of: provider) { _, p in
-                    values = [:]
-                    for f in p.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
-                    if !nameEdited { name = p.usesBrowserSignIn ? p.label : "" }
-                }
-                TextField("Name in Finder", text: Binding(get: { name }, set: { name = $0; nameEdited = true }))
-
-                ForEach(provider.fields) { field in
-                    if !field.choices.isEmpty {
-                        Picker(field.label, selection: binding(field.key)) {
-                            ForEach(field.choices, id: \.value) { Text($0.label).tag($0.value) }
-                        }
-                    } else if field.isPassword {
-                        SecureField(field.label, text: binding(field.key), prompt: Text(field.placeholder))
-                    } else {
-                        TextField(field.label, text: binding(field.key), prompt: Text(field.placeholder))
+            // A plain grid of standard text fields rather than a grouped Form: grouped forms on
+            // macOS right-align their fields, so a space typed at the end of a name didn't show
+            // until the next letter.
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                GridRow {
+                    label("Service")
+                    Picker("Service", selection: $provider) {
+                        ForEach(CloudProvider.allCases) { Text($0.label).tag($0) }
+                    }
+                    .labelsHidden()
+                    .onChange(of: provider) { _, p in
+                        values = [:]
+                        for f in p.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
+                        if !nameEdited { name = p.usesBrowserSignIn ? p.label : "" }
                     }
                 }
-                TextField(provider.folderLabel, text: $folder, prompt: Text(provider.folderPlaceholder))
+                GridRow {
+                    label("Name in Finder")
+                    TextField("", text: $name, prompt: Text("e.g. My Dropbox"))
+                        .onChange(of: name) { _, n in
+                            if n != (provider.usesBrowserSignIn ? provider.label : "") { nameEdited = true }
+                        }
+                }
+                ForEach(provider.fields) { field in
+                    GridRow {
+                        label(field.label)
+                        if !field.choices.isEmpty {
+                            Picker(field.label, selection: binding(field.key)) {
+                                ForEach(field.choices, id: \.value) { Text($0.label).tag($0.value) }
+                            }
+                            .labelsHidden()
+                        } else if field.isPassword {
+                            SecureField("", text: binding(field.key), prompt: Text(field.placeholder))
+                        } else {
+                            TextField("", text: binding(field.key), prompt: Text(field.placeholder))
+                        }
+                    }
+                }
+                GridRow {
+                    label(provider.folderLabel)
+                    TextField("", text: $folder, prompt: Text(provider.folderPlaceholder))
+                }
+            }
+            .textFieldStyle(.roundedBorder)
+            .padding([.top, .horizontal], 20)
 
+            VStack(alignment: .leading, spacing: 8) {
                 if provider.usesBrowserSignIn {
                     Text("Your browser opens to sign in to \(provider.label). MacMod's never sees your password.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -195,10 +218,8 @@ private struct AddDriveSheet: View {
                     Text(error).foregroundStyle(.red).font(.callout)
                 }
             }
-            .formStyle(.grouped)
-            // Grouped forms right-align text fields, which hides a space typed at the end of a
-            // name until the next letter. Left-aligned fields show it straight away.
-            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding([.top, .horizontal], 20)
 
             HStack {
                 Spacer()
@@ -223,6 +244,10 @@ private struct AddDriveSheet: View {
         if name.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         if provider.folderRequired && folder.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         return provider.fields.allSatisfy { $0.optional || !(values[$0.key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text).gridColumnAlignment(.trailing)
     }
 
     private func binding(_ key: String) -> Binding<String> {
