@@ -145,6 +145,7 @@ private struct AddDriveSheet: View {
     @State private var provider: CloudProvider = .dropbox
     @State private var name = "Dropbox"
     @State private var nameEdited = false
+    @State private var useOwnApp = false
     @State private var values: [String: String] = [:]
     @State private var folder = ""
     @State private var working = false
@@ -194,6 +195,29 @@ private struct AddDriveSheet: View {
                     label(provider.folderLabel)
                     TextField("", text: $folder, prompt: Text(provider.folderPlaceholder))
                 }
+                if provider.usesBrowserSignIn {
+                    GridRow {
+                        Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                        HStack {
+                            Toggle("Use my own client ID", isOn: $useOwnApp)
+                            if let help = provider.ownAppHelp {
+                                Link("How to get one", destination: help).font(.callout)
+                            }
+                        }
+                    }
+                    if useOwnApp {
+                        ForEach(provider.ownAppFields) { field in
+                            GridRow {
+                                label(field.label)
+                                if field.isPassword {
+                                    SecureField("", text: binding(field.key), prompt: Text(field.placeholder))
+                                } else {
+                                    TextField("", text: binding(field.key), prompt: Text(field.placeholder))
+                                }
+                            }
+                        }
+                    }
+                }
             }
             .textFieldStyle(.roundedBorder)
             .padding([.top, .horizontal], 20)
@@ -202,11 +226,15 @@ private struct AddDriveSheet: View {
                 if provider.usesBrowserSignIn {
                     Text("Your browser opens to sign in to \(provider.label). MacMod's never sees your password.")
                         .font(.callout).foregroundStyle(.secondary)
+                    if provider == .googleDrive && !useOwnApp {
+                        Text("If Google says “Access blocked: rate_limit_exceeded”, the sign-in that rclone shares with everyone is full for now. Cancel, turn on “Use my own client ID” and follow “How to get one” (about 5 minutes, free).")
+                            .font(.callout).foregroundStyle(.orange)
+                    }
                 }
                 if manager.signingIn {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text("Waiting for you to sign in in your browser…")
+                        Text("Waiting for you to sign in in your browser… Blocked there? Click Cancel.")
                         if let url = manager.signInURL {
                             Link("Open again", destination: url)
                         }
@@ -243,6 +271,9 @@ private struct AddDriveSheet: View {
     private var canAdd: Bool {
         if name.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         if provider.folderRequired && folder.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        if useOwnApp && !provider.ownAppFields.allSatisfy({ !(values[$0.key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }) {
+            return false
+        }
         return provider.fields.allSatisfy { $0.optional || !(values[$0.key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
@@ -259,7 +290,9 @@ private struct AddDriveSheet: View {
         error = nil
         Task {
             do {
-                try await manager.addDrive(name: name, provider: provider, values: values, folder: folder)
+                var sent = values
+                if !useOwnApp { for f in provider.ownAppFields { sent[f.key] = nil } }
+                try await manager.addDrive(name: name, provider: provider, values: sent, folder: folder)
                 isPresented = false
             } catch {
                 self.error = error.localizedDescription

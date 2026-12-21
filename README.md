@@ -25,6 +25,22 @@ Under the hood each drive is an [rclone](https://rclone.org) `nfsmount`: rclone 
    - Dropbox, Google Drive, OneDrive, Box and pCloud: your browser opens to sign in. MacMod's never sees your password.
    - Network storage: type the server, user name and password. For SMB, type the share name (e.g. `Media`) as the Share.
 
+## Google Drive: use your own client ID
+
+Google limits how many new people can sign in through the app that rclone shares with everyone. When it's full, Google shows **"Access blocked: Authorization Error, Error 403: rate_limit_exceeded"**. Your own (free) client ID avoids that and takes about 5 minutes:
+
+1. Go to [console.cloud.google.com](https://console.cloud.google.com) and sign in with your Google account. Create a project when asked (any name, e.g. *Cloud Drives*).
+2. Open [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) and click **Enable**.
+3. Open [Google Auth Platform](https://console.cloud.google.com/auth/overview) and click **Get started**. App name: *Cloud Drives*, support email: yours. Audience: **External**. Contact email: yours. Agree and click **Create**.
+4. Go to **Audience** and click **Publish app**, then **Confirm**. (Without this, Google signs you out every 7 days.)
+5. Go to **Clients** → **Create client**. Application type: **Desktop app**, name: *Cloud Drives*. Click **Create** and keep the window with the **Client ID** and **Client secret** open.
+6. In MacMod's, open **Add Drive…**, pick Google Drive, turn on **Use my own client ID**, paste both and click **Sign In…**.
+7. Google says *"Google hasn't verified this app"*. That's expected: it's your own app. Click **Advanced** → **Go to Cloud Drives (unsafe)** → **Continue**.
+
+## Use your own client ID
+
+Dropbox, OneDrive, Box and pCloud work with the shared sign-in. If one of them ever blocks it, you can make your own app the same way; rclone explains how for [Dropbox](https://rclone.org/dropbox/#get-your-own-dropbox-app-id), [OneDrive](https://rclone.org/onedrive/#getting-your-own-client-id-and-key), [Box](https://rclone.org/box/) and [pCloud](https://rclone.org/pcloud/). Use `http://localhost:53682/` as the redirect address.
+
 ## Good to know
 
 - Wait for "Uploading…" to finish before shutting the Mac down if someone else needs the file right away. Nothing is lost if you don't; it just uploads later.

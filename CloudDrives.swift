@@ -104,6 +104,21 @@ enum CloudProvider: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    /// The user's own OAuth app, for when the one rclone shares with everyone is blocked or
+    /// rate-limited (Google often answers "Access blocked: rate_limit_exceeded").
+    var ownAppFields: [ProviderField] {
+        guard usesBrowserSignIn else { return [] }
+        return [ProviderField(key: "client_id", label: "Client ID", placeholder: "….apps.googleusercontent.com"),
+                ProviderField(key: "client_secret", label: "Client secret", isPassword: true)]
+    }
+
+    /// Step-by-step instructions for making your own client ID.
+    var ownAppHelp: URL? {
+        guard usesBrowserSignIn else { return nil }
+        let anchor = self == .googleDrive ? "google-drive-use-your-own-client-id" : "use-your-own-client-id"
+        return URL(string: "https://github.com/Tcord360/MacCloud#\(anchor)")
+    }
+
     /// What the folder field means for this provider.
     var folderLabel: String { self == .smb ? "Share" : "Folder" }
     var folderPlaceholder: String {
