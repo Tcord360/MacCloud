@@ -1,0 +1,242 @@
+// Settings page for Cloud Drives: the drives, adding one, and the local cache.
+
+import SwiftUI
+
+struct CloudSettingsView: View {
+    @ObservedObject var manager: CloudDriveManager
+    @State private var adding = false
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Status", value: manager.statusText)
+                Text("Drives appear in Finder under Locations and in your home folder under “Cloud Drives”. Open files from there in any app and just save: changes upload a few seconds after the file is closed.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+
+            Section {
+                if manager.drives.isEmpty {
+                    Text("No drives yet. Add Dropbox, Google Drive, OneDrive or a network share.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(manager.drives) { drive in
+                    DriveRow(manager: manager, drive: drive)
+                }
+                Button {
+                    adding = true
+                } label: {
+                    Label("Add Drive…", systemImage: "plus")
+                }
+            } header: {
+                Text("Drives")
+            }
+
+            Section {
+                Picker("Keep up to", selection: $manager.cacheGB) {
+                    ForEach([5, 10, 20, 50, 100, 250], id: \.self) { Text("\($0) GB").tag($0) }
+                }
+                Button("Show Cache in Finder") { NSWorkspace.shared.open(CloudPaths.cache) }
+            } header: {
+                Text("Local copies")
+            } footer: {
+                Text("Files you open are kept on this Mac so they open quickly next time. The oldest are removed when the cache is full. Changes apply the next time a drive connects.")
+            }
+
+            Section {
+                if manager.installing {
+                    HStack { ProgressView().controlSize(.small); Text("Downloading rclone…") }
+                } else if let version = manager.rcloneVersion {
+                    LabeledContent("rclone", value: version)
+                    if let update = manager.rcloneUpdate {
+                        Button("Update rclone to \(update)") { manager.installRclone() }
+                    }
+                } else {
+                    Text("Cloud Drives uses rclone, a free open-source tool, to talk to each service. It's downloaded from rclone.org (about 25 MB).")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button("Download rclone") { manager.installRclone() }
+                }
+                if let error = manager.installError {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+            } header: {
+                Text("Engine")
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(isPresented: $adding) {
+            AddDriveSheet(manager: manager, isPresented: $adding)
+        }
+    }
+}
+
+private struct DriveRow: View {
+    @ObservedObject var manager: CloudDriveManager
+    let drive: CloudDrive
+    @State private var confirmRemove = false
+
+    var body: some View {
+        let state = manager.states[drive.id] ?? .disconnected
+        let activity = manager.activity[drive.id]
+        HStack(alignment: .top) {
+            Image(systemName: drive.provider.symbol)
+                .frame(width: 20)
+                .foregroundStyle(color(state))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(drive.name).font(.headline)
+                Text(subtitle(state, activity))
+                    .font(.caption)
+                    .foregroundStyle(isFailed(state) ? .red : .secondary)
+                    .lineLimit(3)
+            }
+            Spacer()
+            Toggle("Connected", isOn: Binding(
+                get: { drive.keepConnected },
+                set: { manager.setKeepConnected(drive, $0) }))
+                .labelsHidden()
+                .toggleStyle(.switch)
+            Menu {
+                Button("Open in Finder") { manager.open(drive) }.disabled(state != .connected)
+                Button("Show Log") { manager.openLog(drive) }
+                Divider()
+                Button("Remove Drive…", role: .destructive) { confirmRemove = true }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+        .confirmationDialog("Remove \(drive.name)?", isPresented: $confirmRemove) {
+            Button("Remove", role: .destructive) { manager.remove(drive) }
+        } message: {
+            if (activity?.uploading ?? 0) > 0 {
+                Text("\(activity?.uploading ?? 0) changed files haven't uploaded yet and would be lost. Files already in the cloud are not touched.")
+            } else {
+                Text("The drive disappears from this Mac. Files in the cloud are not touched.")
+            }
+        }
+    }
+
+    private func subtitle(_ state: MountState, _ activity: DriveActivity?) -> String {
+        var parts = ["\(drive.provider.label)\(drive.folder.isEmpty ? "" : " · \(drive.folder)")"]
+        if let a = activity, a.uploading > 0 { parts.append("uploading \(a.uploading)") }
+        if let a = activity, a.errored > 0 { parts.append("\(a.errored) failed to upload") }
+        parts.append(state.label)
+        return parts.joined(separator: " · ")
+    }
+
+    private func isFailed(_ state: MountState) -> Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    private func color(_ state: MountState) -> Color {
+        switch state {
+        case .connected: return .green
+        case .connecting: return .orange
+        case .failed: return .red
+        case .disconnected: return .secondary
+        }
+    }
+}
+
+private struct AddDriveSheet: View {
+    @ObservedObject var manager: CloudDriveManager
+    @Binding var isPresented: Bool
+    @State private var provider: CloudProvider = .dropbox
+    @State private var name = "Dropbox"
+    @State private var nameEdited = false
+    @State private var values: [String: String] = [:]
+    @State private var folder = ""
+    @State private var working = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Form {
+                Picker("Service", selection: $provider) {
+                    ForEach(CloudProvider.allCases) { Text($0.label).tag($0) }
+                }
+                .onChange(of: provider) { _, p in
+                    values = [:]
+                    for f in p.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
+                    if !nameEdited { name = p.usesBrowserSignIn ? p.label : "" }
+                }
+                TextField("Name in Finder", text: Binding(get: { name }, set: { name = $0; nameEdited = true }))
+
+                ForEach(provider.fields) { field in
+                    if !field.choices.isEmpty {
+                        Picker(field.label, selection: binding(field.key)) {
+                            ForEach(field.choices, id: \.value) { Text($0.label).tag($0.value) }
+                        }
+                    } else if field.isPassword {
+                        SecureField(field.label, text: binding(field.key), prompt: Text(field.placeholder))
+                    } else {
+                        TextField(field.label, text: binding(field.key), prompt: Text(field.placeholder))
+                    }
+                }
+                TextField(provider.folderLabel, text: $folder, prompt: Text(provider.folderPlaceholder))
+
+                if provider.usesBrowserSignIn {
+                    Text("Your browser opens to sign in to \(provider.label). MacMod's never sees your password.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if manager.signingIn {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Waiting for you to sign in in your browser…")
+                        if let url = manager.signInURL {
+                            Link("Open again", destination: url)
+                        }
+                    }
+                } else if working {
+                    HStack { ProgressView().controlSize(.small); Text("Checking the drive…") }
+                }
+                if let error {
+                    Text(error).foregroundStyle(.red).font(.callout)
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    manager.cancelSignIn()
+                    isPresented = false
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(provider.usesBrowserSignIn ? "Sign In…" : "Add") { add() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working || !canAdd)
+            }
+            .padding()
+        }
+        .frame(width: 480)
+        .onAppear {
+            for f in provider.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
+        }
+    }
+
+    private var canAdd: Bool {
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        if provider.folderRequired && folder.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        return provider.fields.allSatisfy { $0.optional || !(values[$0.key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    private func binding(_ key: String) -> Binding<String> {
+        Binding(get: { values[key] ?? "" }, set: { values[key] = $0 })
+    }
+
+    private func add() {
+        working = true
+        error = nil
+        Task {
+            do {
+                try await manager.addDrive(name: name, provider: provider, values: values, folder: folder)
+                isPresented = false
+            } catch {
+                self.error = error.localizedDescription
+            }
+            working = false
+        }
+    }
+}
