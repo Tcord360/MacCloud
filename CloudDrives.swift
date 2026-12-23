@@ -411,8 +411,10 @@ final class CloudDriveManager: ObservableObject {
         let fm = FileManager.default
 
         if MountInfo.isMounted(point.path) {
-            // Left over from a crash or a quit that didn't get to unmount.
-            _ = try? Process.run(URL(fileURLWithPath: "/usr/sbin/diskutil"), arguments: ["unmount", "force", point.path]).waitUntilExit()
+            // Left over from a crash or a quit that didn't get to unmount: clear that first.
+            states[drive.id] = .connecting
+            release(MountProcess(drive: drive, cacheGB: cacheGB))
+            return
         }
         try? fm.createDirectory(at: point, withIntermediateDirectories: true)
         if let items = try? fm.contentsOfDirectory(atPath: point.path), !items.filter({ $0 != ".DS_Store" }).isEmpty,
@@ -468,12 +470,19 @@ final class CloudDriveManager: ObservableObject {
     private func release(_ mount: MountProcess) {
         let path = mount.drive.mountPoint.path
         releasing[path] = mount
-        mount.stop()
-        Task {
-            await mount.finish()
-            guard releasing[path] === mount else { return }
-            releasing[path] = nil
-            for d in drives where d.keepConnected && d.mountPoint.path == path && states[d.id] == .connecting && mounts[d.id] == nil {
+        mount.close { [weak self] in
+            Task { @MainActor in self?.released(path, mount) }
+        }
+    }
+
+    private func released(_ path: String, _ mount: MountProcess) {
+        guard releasing[path] === mount else { return }
+        releasing[path] = nil
+        for d in drives where d.keepConnected && d.mountPoint.path == path && states[d.id] == .connecting && mounts[d.id] == nil {
+            if MountInfo.isMounted(path) {
+                states[d.id] = .failed("macOS can't let go of the previous connection. Restarting the Mac helps.")
+                retryAt[d.id] = Date().addingTimeInterval(60)
+            } else {
                 connect(d)
             }
         }
@@ -486,14 +495,15 @@ final class CloudDriveManager: ObservableObject {
     }
 
     func disconnectAll(wait: Bool = false) {
-        let all = Array(mounts.values)
+        let active = Array(mounts.values)
+        let all = active + releasing.values
         mounts.removeAll()
         for d in drives { states[d.id] = .disconnected }
         activity.removeAll()
-        all.forEach { release($0) }
+        active.forEach { release($0) }
         if wait {
-            let deadline = Date().addingTimeInterval(3)
-            while all.contains(where: { $0.isRunning }) && Date() < deadline { usleep(100_000) }
+            let deadline = Date().addingTimeInterval(5)
+            while all.contains(where: { !$0.isGone }) && Date() < deadline { usleep(100_000) }
             all.forEach { $0.removeEmptyMountPoint() }
         }
     }
@@ -590,7 +600,8 @@ final class MountProcess: @unchecked Sendable {
         self.cacheGB = cacheGB
     }
 
-    var isRunning: Bool { process.isRunning }
+    /// rclone has stopped and nothing is mounted anymore.
+    var isGone: Bool { !process.isRunning && !MountInfo.isMounted(drive.mountPoint.path) }
     var logFile: URL { CloudPaths.logs.appendingPathComponent("\(drive.remote).log") }
 
     func start() throws {
@@ -625,20 +636,31 @@ final class MountProcess: @unchecked Sendable {
         try process.run()
     }
 
-    func stop() {
-        // rclone unmounts on SIGTERM; changes not uploaded yet stay in the cache for next time.
-        if process.isRunning { process.terminate() }
+    /// Unmounts the drive and stops rclone on a thread of its own, so it also gets done while
+    /// the app is quitting. Calls `done` there once both are gone, or after 20 seconds or so.
+    func close(_ done: @escaping @Sendable () -> Void) {
+        Thread.detachNewThread {
+            self.shutDown()
+            done()
+        }
     }
 
-    /// Waits until rclone has stopped and the mount is gone, helping along when either hangs.
-    func finish() async {
+    private func shutDown() {
         let point = drive.mountPoint.path
+        // Unmount before stopping rclone. rclone ends by itself after that; told to stop first, it
+        // would unmount with diskutil, which looks inside the drive. That hangs when the drive is
+        // dead, and makes macOS ask for permission. Changes not uploaded yet stay in the cache for
+        // next time.
         for step in 0..<80 {   // 20 seconds
-            let mounted = MountInfo.isMounted(point)
-            if !process.isRunning && !mounted { break }
-            if mounted && (step == 20 || (!process.isRunning && step % 20 == 2)) { await Self.forceUnmount(point) }
+            if MountInfo.isMounted(point) {
+                if step % 8 == 0 { Self.run("/sbin/umount", ["-f", point], limit: 5) }
+            } else if !process.isRunning {
+                break
+            } else if step % 8 == 0 {
+                process.terminate()
+            }
             if step == 60 && process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            usleep(250_000)
         }
         removeEmptyMountPoint()
     }
@@ -654,14 +676,12 @@ final class MountProcess: @unchecked Sendable {
         _ = rmdir(point)
     }
 
-    private static func forceUnmount(_ point: String) async {
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global().async {
-                let p = try? Process.run(URL(fileURLWithPath: "/usr/sbin/diskutil"), arguments: ["unmount", "force", point])
-                p?.waitUntilExit()
-                done.resume()
-            }
-        }
+    /// Runs a tool, but gives up waiting for it after `limit` seconds.
+    private static func run(_ path: String, _ arguments: [String], limit: TimeInterval) {
+        guard let p = try? Process.run(URL(fileURLWithPath: path), arguments: arguments) else { return }
+        let deadline = Date().addingTimeInterval(limit)
+        while p.isRunning && Date() < deadline { usleep(50_000) }
+        if p.isRunning { p.terminate() }
     }
 
     func lastError() -> String? {
