@@ -208,6 +208,9 @@ final class CloudDriveManager: ObservableObject {
     @Published private(set) var signInURL: URL?
 
     private var mounts: [UUID: MountProcess] = [:]
+    /// Drives on their way out, by mount point. Nothing new is mounted there until they are gone:
+    /// the old rclone would otherwise unmount the new drive.
+    private var releasing: [String: MountProcess] = [:]
     private var signInProcess: Process?
     private var timer: Timer?
     private var retryAt: [UUID: Date] = [:]
@@ -401,6 +404,10 @@ final class CloudDriveManager: ObservableObject {
     func connect(_ drive: CloudDrive) {
         guard running, Rclone.isInstalled, mounts[drive.id] == nil else { return }
         let point = drive.mountPoint
+        if releasing[point.path] != nil {
+            states[drive.id] = .connecting   // release() connects it once the old one is gone
+            return
+        }
         let fm = FileManager.default
 
         if MountInfo.isMounted(point.path) {
@@ -440,7 +447,7 @@ final class CloudDriveManager: ObservableObject {
                 }
             }
             if mounts[drive.id] === mount, states[drive.id] == .connecting {
-                mount.stop()
+                lost(drive.id, mount, mount.lastError() ?? "The drive didn't appear in time")
             }
         }
     }
@@ -451,9 +458,25 @@ final class CloudDriveManager: ObservableObject {
             states[drive.id] = .disconnected
             return
         }
-        mount.stop()
+        release(mount)
         states[drive.id] = .disconnected
         activity[drive.id] = nil
+    }
+
+    /// Stops a drive's rclone and waits until its mount is gone, then connects the drive that
+    /// should be there now, if it was turned back on in the meantime.
+    private func release(_ mount: MountProcess) {
+        let path = mount.drive.mountPoint.path
+        releasing[path] = mount
+        mount.stop()
+        Task {
+            await mount.finish()
+            guard releasing[path] === mount else { return }
+            releasing[path] = nil
+            for d in drives where d.keepConnected && d.mountPoint.path == path && states[d.id] == .connecting && mounts[d.id] == nil {
+                connect(d)
+            }
+        }
     }
 
     func connectAll() {
@@ -467,10 +490,11 @@ final class CloudDriveManager: ObservableObject {
         mounts.removeAll()
         for d in drives { states[d.id] = .disconnected }
         activity.removeAll()
-        all.forEach { $0.stop() }
+        all.forEach { release($0) }
         if wait {
             let deadline = Date().addingTimeInterval(3)
             while all.contains(where: { $0.isRunning }) && Date() < deadline { usleep(100_000) }
+            all.forEach { $0.removeEmptyMountPoint() }
         }
     }
 
@@ -480,16 +504,16 @@ final class CloudDriveManager: ObservableObject {
 
     private func mountEnded(_ id: UUID, _ mount: MountProcess, _ message: String?) {
         guard mounts[id] === mount else { return }   // stopped on purpose
+        lost(id, mount, message ?? "rclone stopped")
+    }
+
+    /// A drive that should be connected no longer is.
+    private func lost(_ id: UUID, _ mount: MountProcess, _ message: String) {
         mounts[id] = nil
-        // Don't leave a mount behind with nothing serving it: apps touching it would hang.
-        let point = mount.drive.mountPoint.path
-        if MountInfo.isMounted(point) {
-            DispatchQueue.global().async {
-                _ = try? Process.run(URL(fileURLWithPath: "/usr/sbin/diskutil"), arguments: ["unmount", "force", point])
-            }
-        }
+        // Also unmounts: with nothing serving the mount, apps touching it would hang.
+        release(mount)
         activity[id] = nil
-        states[id] = .failed(message ?? "rclone stopped")
+        states[id] = .failed(message)
         // Try again later, waiting longer each time (network gone, server asleep…).
         let n = (retryCount[id] ?? 0) + 1
         retryCount[id] = n
@@ -505,6 +529,12 @@ final class CloudDriveManager: ObservableObject {
             }
         }
         for (id, mount) in mounts where states[id] == .connected {
+            // Ejected in Finder or dropped by macOS while rclone keeps running. Files saved there
+            // now would stay on this Mac, so don't keep saying it's connected.
+            guard MountInfo.isMounted(mount.drive.mountPoint.path) else {
+                lost(id, mount, "The drive was ejected")
+                continue
+            }
             Task {
                 if let stats = await mount.stats() { activity[id] = stats }
             }
@@ -596,13 +626,40 @@ final class MountProcess: @unchecked Sendable {
     }
 
     func stop() {
-        guard process.isRunning else { return }
         // rclone unmounts on SIGTERM; changes not uploaded yet stay in the cache for next time.
-        process.terminate()
+        if process.isRunning { process.terminate() }
+    }
+
+    /// Waits until rclone has stopped and the mount is gone, helping along when either hangs.
+    func finish() async {
         let point = drive.mountPoint.path
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-            if MountInfo.isMounted(point) {
-                _ = try? Process.run(URL(fileURLWithPath: "/usr/sbin/diskutil"), arguments: ["unmount", "force", point])
+        for step in 0..<80 {   // 20 seconds
+            let mounted = MountInfo.isMounted(point)
+            if !process.isRunning && !mounted { break }
+            if mounted && (step == 20 || (!process.isRunning && step % 20 == 2)) { await Self.forceUnmount(point) }
+            if step == 60 && process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        removeEmptyMountPoint()
+    }
+
+    /// Without the folder, saving to a drive that isn't connected fails instead of quietly
+    /// leaving the file on this Mac. A folder with files in it is kept.
+    func removeEmptyMountPoint() {
+        let point = drive.mountPoint.path
+        guard !MountInfo.isMounted(point) else { return }
+        if (try? FileManager.default.contentsOfDirectory(atPath: point)) == [".DS_Store"] {
+            unlink(point + "/.DS_Store")
+        }
+        _ = rmdir(point)
+    }
+
+    private static func forceUnmount(_ point: String) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                let p = try? Process.run(URL(fileURLWithPath: "/usr/sbin/diskutil"), arguments: ["unmount", "force", point])
+                p?.waitUntilExit()
+                done.resume()
             }
         }
     }
