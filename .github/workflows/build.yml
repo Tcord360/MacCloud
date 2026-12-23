@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel  # builds both architectures; the arm64 runners were out of capacity
     env:
       BUILD_NUMBER: ${{ github.run_number }}
     steps:
