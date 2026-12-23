@@ -386,7 +386,7 @@ final class CloudDriveManager: ObservableObject {
             _ = try? await Rclone.run(["config", "delete", drive.remote])
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             // Only an empty folder is removed, never one with files in it.
-            _ = rmdir(drive.mountPoint.path)
+            if !MountInfo.isMounted(drive.mountPoint.path) { _ = rmdir(drive.mountPoint.path) }
         }
     }
 
@@ -410,10 +410,12 @@ final class CloudDriveManager: ObservableObject {
         }
         let fm = FileManager.default
 
-        if MountInfo.isMounted(point.path) {
+        let mount = MountProcess(drive: drive, cacheGB: cacheGB)
+        mount.findLeftover(besides: Set(mounts.values.compactMap(\.pid) + releasing.values.compactMap(\.pid)))
+        if !mount.isGone {
             // Left over from a crash or a quit that didn't get to unmount: clear that first.
             states[drive.id] = .connecting
-            release(MountProcess(drive: drive, cacheGB: cacheGB))
+            release(mount)
             return
         }
         try? fm.createDirectory(at: point, withIntermediateDirectories: true)
@@ -424,7 +426,6 @@ final class CloudDriveManager: ObservableObject {
         }
         try? fm.removeItem(at: point.appendingPathComponent(".DS_Store"))
 
-        let mount = MountProcess(drive: drive, cacheGB: cacheGB)
         mounts[drive.id] = mount
         states[drive.id] = .connecting
         mount.onExit = { [weak self] message in
@@ -601,7 +602,29 @@ final class MountProcess: @unchecked Sendable {
     }
 
     /// rclone has stopped and nothing is mounted anymore.
-    var isGone: Bool { !process.isRunning && !MountInfo.isMounted(drive.mountPoint.path) }
+    var isGone: Bool { pid == nil && !MountInfo.isMounted(drive.mountPoint.path) }
+    /// The running rclone: ours, or one an earlier MacMod's left behind.
+    var pid: pid_t? {
+        if process.isRunning { return process.processIdentifier }
+        if let leftover, Self.isRclone(leftover) { return leftover }
+        return nil
+    }
+    private var leftover: pid_t?
+    private var pidFile: URL { CloudPaths.support.appendingPathComponent("\(drive.remote).pid") }
+
+    /// Looks for an rclone that's still serving this drive because MacMod's crashed. `besides` are
+    /// the ones in use now: after a restart an old number can belong to another drive's rclone.
+    func findLeftover(besides inUse: Set<pid_t>) {
+        guard let text = try? String(contentsOf: pidFile, encoding: .utf8), let old = pid_t(text),
+              !inUse.contains(old), Self.isRclone(old) else { return }
+        leftover = old
+    }
+
+    private static func isRclone(_ pid: pid_t) -> Bool {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+        return String(cString: buffer) == CloudPaths.rclone.path
+    }
     var logFile: URL { CloudPaths.logs.appendingPathComponent("\(drive.remote).log") }
 
     func start() throws {
@@ -634,10 +657,11 @@ final class MountProcess: @unchecked Sendable {
             self.onExit?(self.lastError())
         }
         try process.run()
+        try? "\(process.processIdentifier)".write(to: pidFile, atomically: true, encoding: .utf8)
     }
 
     /// Unmounts the drive and stops rclone on a thread of its own, so it also gets done while
-    /// the app is quitting. Calls `done` there once both are gone, or after 20 seconds or so.
+    /// the app is quitting. Calls `done` there once both are gone, or after 40 seconds or so.
     func close(_ done: @escaping @Sendable () -> Void) {
         Thread.detachNewThread {
             self.shutDown()
@@ -647,22 +671,30 @@ final class MountProcess: @unchecked Sendable {
 
     private func shutDown() {
         let point = drive.mountPoint.path
-        // Unmount before stopping rclone. rclone ends by itself after that; told to stop first, it
-        // would unmount with diskutil, which looks inside the drive. That hangs when the drive is
-        // dead, and makes macOS ask for permission. Changes not uploaded yet stay in the cache for
-        // next time.
-        for step in 0..<80 {   // 20 seconds
+        // Unmount before stopping rclone: told to stop first, it would unmount with diskutil, which
+        // looks inside the drive. That hangs when the drive is dead, and makes macOS ask for
+        // permission. Changes not uploaded yet stay in the cache for next time.
+        let started = Date()
+        var askedToStop: Date?
+        while Date().timeIntervalSince(started) < 40 {
             if MountInfo.isMounted(point) {
-                if step % 8 == 0 { Self.run("/sbin/umount", ["-f", point], limit: 5) }
-            } else if !process.isRunning {
-                break
-            } else if step % 8 == 0 {
-                process.terminate()
+                // Takes over 10 seconds when rclone died while a file was being written.
+                Self.run("/sbin/umount", ["-f", point], limit: 20)
+                if !MountInfo.isMounted(point) { continue }
+            } else {
+                removeEmptyMountPoint()
+                guard let pid else { break }
+                if let asked = askedToStop {
+                    if Date().timeIntervalSince(asked) > 15 { kill(pid, SIGKILL) }
+                } else {
+                    kill(pid, SIGTERM)
+                    askedToStop = Date()
+                }
             }
-            if step == 60 && process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            usleep(250_000)
+            usleep(100_000)
         }
         removeEmptyMountPoint()
+        if pid == nil { try? FileManager.default.removeItem(at: pidFile) }
     }
 
     /// Without the folder, saving to a drive that isn't connected fails instead of quietly
