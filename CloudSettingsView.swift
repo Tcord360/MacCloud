@@ -63,8 +63,14 @@ struct CloudSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $adding) {
-            AddDriveSheet(manager: manager, isPresented: $adding)
+        // Adding a drive takes over this page instead of opening a sheet, so there is no second
+        // window that can end up behind this one. As an overlay it can't change the page's size,
+        // which the Settings window takes over from the form.
+        .opacity(adding ? 0 : 1)
+        .disabled(adding)
+        .accessibilityHidden(adding)
+        .overlay {
+            if adding { AddDriveView(manager: manager, isPresented: $adding) }
         }
     }
 }
@@ -139,7 +145,7 @@ private struct DriveRow: View {
     }
 }
 
-private struct AddDriveSheet: View {
+private struct AddDriveView: View {
     @ObservedObject var manager: CloudDriveManager
     @Binding var isPresented: Bool
     @State private var provider: CloudProvider = .dropbox
@@ -152,103 +158,117 @@ private struct AddDriveSheet: View {
     @State private var error: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // A plain grid of standard text fields rather than a grouped Form: grouped forms on
-            // macOS right-align their fields, so a space typed at the end of a name didn't show
-            // until the next letter.
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
-                GridRow {
-                    label("Service")
-                    Picker("Service", selection: $provider) {
-                        ForEach(CloudProvider.allCases) { Text($0.label).tag($0) }
-                    }
-                    .labelsHidden()
-                    .onChange(of: provider) { _, p in
-                        values = [:]
-                        for f in p.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
-                        if !nameEdited { name = p.usesBrowserSignIn ? p.label : "" }
-                    }
-                }
-                GridRow {
-                    label("Name in Finder")
-                    TextField("", text: $name, prompt: Text("e.g. My Dropbox"))
-                        .onChange(of: name) { _, n in
-                            if n != (provider.usesBrowserSignIn ? provider.label : "") { nameEdited = true }
-                        }
-                }
-                ForEach(provider.fields) { field in
-                    GridRow {
-                        label(field.label)
-                        if !field.choices.isEmpty {
-                            Picker(field.label, selection: binding(field.key)) {
-                                ForEach(field.choices, id: \.value) { Text($0.label).tag($0.value) }
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Add Drive").font(.title2.bold())
+                        .padding([.top, .horizontal], 20)
+
+                    // A plain grid of standard text fields rather than a grouped Form: grouped forms on
+                    // macOS right-align their fields, so a space typed at the end of a name didn't show
+                    // until the next letter.
+                    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
+                        GridRow {
+                            label("Service")
+                            Picker("Service", selection: $provider) {
+                                ForEach(CloudProvider.allCases) { Text($0.label).tag($0) }
                             }
                             .labelsHidden()
-                        } else if field.isPassword {
-                            SecureField("", text: binding(field.key), prompt: Text(field.placeholder))
-                        } else {
-                            TextField("", text: binding(field.key), prompt: Text(field.placeholder))
-                        }
-                    }
-                }
-                GridRow {
-                    label(provider.folderLabel)
-                    TextField("", text: $folder, prompt: Text(provider.folderPlaceholder))
-                }
-                if provider.usesBrowserSignIn {
-                    GridRow {
-                        Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
-                        HStack {
-                            Toggle("Use my own client ID", isOn: $useOwnApp)
-                            if let help = provider.ownAppHelp {
-                                Link("How to get one", destination: help).font(.callout)
+                            .onChange(of: provider) { _, p in
+                                values = [:]
+                                for f in p.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
+                                if !nameEdited { name = p.usesBrowserSignIn ? p.label : "" }
                             }
                         }
-                    }
-                    if useOwnApp {
-                        ForEach(provider.ownAppFields) { field in
+                        GridRow {
+                            label("Name in Finder")
+                            TextField("", text: $name, prompt: Text("e.g. My Dropbox"))
+                                .frame(maxWidth: .infinity)
+                                .onChange(of: name) { _, n in
+                                    if n != (provider.usesBrowserSignIn ? provider.label : "") { nameEdited = true }
+                                }
+                        }
+                        ForEach(provider.fields) { field in
                             GridRow {
                                 label(field.label)
-                                if field.isPassword {
+                                if !field.choices.isEmpty {
+                                    Picker(field.label, selection: binding(field.key)) {
+                                        ForEach(field.choices, id: \.value) { Text($0.label).tag($0.value) }
+                                    }
+                                    .labelsHidden()
+                                } else if field.isPassword {
                                     SecureField("", text: binding(field.key), prompt: Text(field.placeholder))
                                 } else {
                                     TextField("", text: binding(field.key), prompt: Text(field.placeholder))
                                 }
                             }
                         }
-                    }
-                }
-            }
-            .textFieldStyle(.roundedBorder)
-            .padding([.top, .horizontal], 20)
-
-            VStack(alignment: .leading, spacing: 8) {
-                if provider.usesBrowserSignIn {
-                    Text("Your browser opens to sign in to \(provider.label). MacMod's never sees your password.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    if provider == .googleDrive && !useOwnApp {
-                        Text("If Google says “Access blocked: rate_limit_exceeded”, the sign-in that rclone shares with everyone is full for now. Cancel, turn on “Use my own client ID” and follow “How to get one” (about 5 minutes, free).")
-                            .font(.callout).foregroundStyle(.orange)
-                    }
-                }
-                if manager.signingIn {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("Waiting for you to sign in in your browser… Blocked there? Click Cancel.")
-                        if let url = manager.signInURL {
-                            Link("Open again", destination: url)
+                        GridRow {
+                            label(provider.folderLabel)
+                            TextField("", text: $folder, prompt: Text(provider.folderPlaceholder))
+                        }
+                        if provider.usesBrowserSignIn {
+                            GridRow {
+                                Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                                HStack {
+                                    Toggle("Use my own client ID", isOn: $useOwnApp)
+                                        .fixedSize()
+                                    if let help = provider.ownAppHelp {
+                                        Link("How to get one", destination: help).font(.callout).fixedSize()
+                                    }
+                                }
+                            }
+                            if useOwnApp {
+                                ForEach(provider.ownAppFields) { field in
+                                    GridRow {
+                                        label(field.label)
+                                        if field.isPassword {
+                                            SecureField("", text: binding(field.key), prompt: Text(field.placeholder))
+                                        } else {
+                                            TextField("", text: binding(field.key), prompt: Text(field.placeholder))
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                } else if working {
-                    HStack { ProgressView().controlSize(.small); Text("Checking the drive…") }
-                }
-                if let error {
-                    Text(error).foregroundStyle(.red).font(.callout)
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            .padding([.top, .horizontal], 20)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding([.top, .horizontal], 20)
 
+                    VStack(alignment: .leading, spacing: 8) {
+                        if provider.usesBrowserSignIn {
+                            Text("Your browser opens to sign in to \(provider.label). MacMod's never sees your password.")
+                                .font(.callout).foregroundStyle(.secondary)
+                            if provider == .googleDrive && !useOwnApp {
+                                Text("If Google says “Access blocked: rate_limit_exceeded”, the sign-in that rclone shares with everyone is full for now. Cancel, turn on “Use my own client ID” and follow “How to get one” (about 5 minutes, free).")
+                                    .font(.callout).foregroundStyle(.orange)
+                            }
+                        }
+                        if manager.signingIn {
+                            HStack {
+                                ProgressView().controlSize(.small)
+                                Text("Waiting for you to sign in in your browser… Blocked there? Click Cancel.")
+                                if let url = manager.signInURL {
+                                    Link("Open again", destination: url)
+                                }
+                            }
+                        } else if working {
+                            HStack { ProgressView().controlSize(.small); Text("Checking the drive…") }
+                        }
+                        if let error {
+                            Text(error).foregroundStyle(.red).font(.callout)
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding([.top, .horizontal], 20)
+                }
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Divider()
             HStack {
                 Spacer()
                 Button("Cancel") {
@@ -262,9 +282,10 @@ private struct AddDriveSheet: View {
             }
             .padding()
         }
-        .frame(width: 480)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            for f in provider.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
+            // Also runs when coming back from another Settings page: keep what was picked.
+            for f in provider.fields where !f.choices.isEmpty && values[f.key] == nil { values[f.key] = f.choices[0].value }
         }
     }
 
