@@ -744,7 +744,12 @@ final class MountProcess: @unchecked Sendable {
         guard process.isRunning, !MountInfo.isMounted(point), Rclone.isListening(nfsPort) else { return nil }
         var options = ["port=\(nfsPort)", "mountport=\(nfsPort)", "tcp",
                        // Locks over the local connection aren't supported; macOS keeps them itself.
-                       "locallocks"]
+                       "locallocks",
+                       // rclone answers one request at a time, so opening a big file holds up the rest.
+                       // By default macOS then says "Server connections interrupted" within 10
+                       // seconds. With a fixed 60-second timer it takes minutes of silence.
+                       // MacMod's itself notices when rclone stops or an upload fails.
+                       "dumbtimer", "timeo=600"]
         // With "localhost", mount_nfs connects to this Mac whatever name the server is given, and
         // Finder shows that name. Older versions of macOS don't know the option.
         options.append("localhost")
