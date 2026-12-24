@@ -4,7 +4,7 @@ import SwiftUI
 
 struct CloudSettingsView: View {
     @ObservedObject var manager: CloudDriveManager
-    @State private var adding = false
+    @State private var form: DriveForm?
 
     var body: some View {
         Form {
@@ -20,10 +20,10 @@ struct CloudSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(manager.drives) { drive in
-                    DriveRow(manager: manager, drive: drive)
+                    DriveRow(manager: manager, drive: drive) { form = .signIn(drive) }
                 }
                 Button {
-                    adding = true
+                    form = .add
                 } label: {
                     Label("Add Drive…", systemImage: "plus")
                 }
@@ -66,18 +66,24 @@ struct CloudSettingsView: View {
         // Adding a drive takes over this page instead of opening a sheet, so there is no second
         // window that can end up behind this one. As an overlay it can't change the page's size,
         // which the Settings window takes over from the form.
-        .opacity(adding ? 0 : 1)
-        .disabled(adding)
-        .accessibilityHidden(adding)
+        .opacity(form == nil ? 1 : 0)
+        .disabled(form != nil)
+        .accessibilityHidden(form != nil)
         .overlay {
-            if adding { AddDriveView(manager: manager, isPresented: $adding) }
+            if let form { DriveFormView(manager: manager, form: form) { self.form = nil } }
         }
     }
+}
+
+private enum DriveForm: Equatable {
+    case add
+    case signIn(CloudDrive)
 }
 
 private struct DriveRow: View {
     @ObservedObject var manager: CloudDriveManager
     let drive: CloudDrive
+    let signIn: () -> Void
     @State private var confirmRemove = false
 
     var body: some View {
@@ -103,6 +109,9 @@ private struct DriveRow: View {
             Menu {
                 Button("Open in Finder") { manager.open(drive) }.disabled(state != .connected)
                 Button("Show Log") { manager.openLog(drive) }
+                if drive.provider.usesBrowserSignIn {
+                    Button("Sign In Again…", action: signIn).disabled(manager.signingIn)
+                }
                 Divider()
                 Button("Remove Drive…", role: .destructive) { confirmRemove = true }
             } label: {
@@ -145,12 +154,15 @@ private struct DriveRow: View {
     }
 }
 
-private struct AddDriveView: View {
+/// Adds a drive, or signs in to one again.
+private struct DriveFormView: View {
     @ObservedObject var manager: CloudDriveManager
-    @Binding var isPresented: Bool
+    let form: DriveForm
+    let close: () -> Void
     @State private var provider: CloudProvider = .dropbox
     @State private var name = "Dropbox"
     @State private var nameEdited = false
+    @State private var loaded = false
     @State private var useOwnApp = false
     @State private var values: [String: String] = [:]
     @State private var folder = ""
@@ -161,58 +173,66 @@ private struct AddDriveView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("Add Drive").font(.title2.bold())
+                    Text(existing.map { "Sign in to \($0.name) again" } ?? "Add Drive").font(.title2.bold())
                         .padding([.top, .horizontal], 20)
 
                     // A plain grid of standard text fields rather than a grouped Form: grouped forms on
                     // macOS right-align their fields, so a space typed at the end of a name didn't show
                     // until the next letter.
                     Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
-                        GridRow {
-                            label("Service")
-                            Picker("Service", selection: $provider) {
-                                ForEach(CloudProvider.allCases) { Text($0.label).tag($0) }
-                            }
-                            .labelsHidden()
-                            .onChange(of: provider) { _, p in
-                                values = [:]
-                                for f in p.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
-                                if !nameEdited { name = p.usesBrowserSignIn ? p.label : "" }
-                            }
-                        }
-                        GridRow {
-                            label("Name in Finder")
-                            TextField("", text: $name, prompt: Text("e.g. My Dropbox"))
-                                .frame(maxWidth: .infinity)
-                                .onChange(of: name) { _, n in
-                                    if n != (provider.usesBrowserSignIn ? provider.label : "") { nameEdited = true }
-                                }
-                        }
-                        ForEach(provider.fields) { field in
+                        if existing == nil {
                             GridRow {
-                                label(field.label)
-                                if !field.choices.isEmpty {
-                                    Picker(field.label, selection: binding(field.key)) {
-                                        ForEach(field.choices, id: \.value) { Text($0.label).tag($0.value) }
-                                    }
-                                    .labelsHidden()
-                                } else if field.isPassword {
-                                    SecureField("", text: binding(field.key), prompt: Text(field.placeholder))
-                                } else {
-                                    TextField("", text: binding(field.key), prompt: Text(field.placeholder))
+                                label("Service")
+                                Picker("Service", selection: $provider) {
+                                    ForEach(CloudProvider.allCases) { Text($0.label).tag($0) }
+                                }
+                                .labelsHidden()
+                                .onChange(of: provider) { _, p in
+                                    values = [:]
+                                    for f in p.fields where !f.choices.isEmpty { values[f.key] = f.choices[0].value }
+                                    if !nameEdited { name = p.usesBrowserSignIn ? p.label : "" }
+                                    useOwnApp = p.needsOwnApp
+                                    fillInOwnApp()
                                 }
                             }
-                        }
-                        GridRow {
-                            label(provider.folderLabel)
-                            TextField("", text: $folder, prompt: Text(provider.folderPlaceholder))
+                            GridRow {
+                                label("Name in Finder")
+                                TextField("", text: $name, prompt: Text("e.g. My Dropbox"))
+                                    .frame(maxWidth: .infinity)
+                                    .onChange(of: name) { _, n in
+                                        if n != (provider.usesBrowserSignIn ? provider.label : "") { nameEdited = true }
+                                    }
+                            }
+                            ForEach(provider.fields) { field in
+                                GridRow {
+                                    label(field.label)
+                                    if !field.choices.isEmpty {
+                                        Picker(field.label, selection: binding(field.key)) {
+                                            ForEach(field.choices, id: \.value) { Text($0.label).tag($0.value) }
+                                        }
+                                        .labelsHidden()
+                                    } else if field.isPassword {
+                                        SecureField("", text: binding(field.key), prompt: Text(field.placeholder))
+                                    } else {
+                                        TextField("", text: binding(field.key), prompt: Text(field.placeholder))
+                                    }
+                                }
+                            }
+                            GridRow {
+                                label(provider.folderLabel)
+                                TextField("", text: $folder, prompt: Text(provider.folderPlaceholder))
+                            }
                         }
                         if provider.usesBrowserSignIn {
                             GridRow {
                                 Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
                                 HStack {
-                                    Toggle("Use my own client ID", isOn: $useOwnApp)
-                                        .fixedSize()
+                                    if provider.needsOwnApp {
+                                        Text("Needs your own client ID").fixedSize()
+                                    } else {
+                                        Toggle("Use my own client ID", isOn: $useOwnApp)
+                                            .fixedSize()
+                                    }
                                     if let help = provider.ownAppHelp {
                                         Link("How to get one", destination: help).font(.callout).fixedSize()
                                     }
@@ -240,9 +260,9 @@ private struct AddDriveView: View {
                         if provider.usesBrowserSignIn {
                             Text("Your browser opens to sign in to \(provider.label). MacMod's never sees your password.")
                                 .font(.callout).foregroundStyle(.secondary)
-                            if provider == .googleDrive && !useOwnApp {
-                                Text("If Google says “Access blocked: rate_limit_exceeded”, the sign-in that rclone shares with everyone is full for now. Cancel, turn on “Use my own client ID” and follow “How to get one” (about 5 minutes, free).")
-                                    .font(.callout).foregroundStyle(.orange)
+                            if provider.needsOwnApp {
+                                Text("The sign-in that rclone used to share with everyone is over Google's limit and is being retired, so Google Drive needs your own client ID. It's free and takes about 10 minutes, once: follow “How to get one”. For more Google drives it's filled in for you.")
+                                    .font(.callout).foregroundStyle(.secondary)
                             }
                         }
                         if manager.signingIn {
@@ -273,7 +293,7 @@ private struct AddDriveView: View {
                 Spacer()
                 Button("Cancel") {
                     manager.cancelSignIn()
-                    isPresented = false
+                    close()
                 }
                 .keyboardShortcut(.cancelAction)
                 Button(provider.usesBrowserSignIn ? "Sign In…" : "Add") { add() }
@@ -286,12 +306,37 @@ private struct AddDriveView: View {
         .onAppear {
             // Also runs when coming back from another Settings page: keep what was picked.
             for f in provider.fields where !f.choices.isEmpty && values[f.key] == nil { values[f.key] = f.choices[0].value }
+            if let existing, !loaded {
+                loaded = true
+                name = existing.name
+                nameEdited = true
+                provider = existing.provider
+                useOwnApp = existing.provider.needsOwnApp
+                fillInOwnApp()
+            }
+        }
+    }
+
+    private var existing: CloudDrive? {
+        if case .signIn(let drive) = form { return drive }
+        return nil
+    }
+
+    /// Fills in the client ID this drive, or another drive of the same service, already uses.
+    private func fillInOwnApp() {
+        let provider = provider
+        guard provider.usesBrowserSignIn else { return }
+        Task {
+            let app = await manager.ownApp(for: provider, drive: existing)
+            guard !app.isEmpty, self.provider == provider, (values["client_id"] ?? "").isEmpty else { return }
+            values.merge(app) { _, new in new }
+            useOwnApp = true
         }
     }
 
     private var canAdd: Bool {
         if name.trimmingCharacters(in: .whitespaces).isEmpty { return false }
-        if provider.folderRequired && folder.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        if existing == nil && provider.folderRequired && folder.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         if useOwnApp && !provider.ownAppFields.allSatisfy({ !(values[$0.key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }) {
             return false
         }
@@ -313,8 +358,12 @@ private struct AddDriveView: View {
             do {
                 var sent = values
                 if !useOwnApp { for f in provider.ownAppFields { sent[f.key] = nil } }
-                try await manager.addDrive(name: name, provider: provider, values: sent, folder: folder)
-                isPresented = false
+                if let existing {
+                    try await manager.signInAgain(existing, values: sent)
+                } else {
+                    try await manager.addDrive(name: name, provider: provider, values: sent, folder: folder)
+                }
+                close()
             } catch {
                 self.error = error.localizedDescription
             }

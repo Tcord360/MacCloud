@@ -15,7 +15,7 @@ Open Blender, pick your `.blend` file from the Dropbox drive, work, hit save. Th
 - Drives reconnect on their own at login, after the Mac wakes and when the network comes back.
 - Files you've opened stay in the cache (20 GB by default, change it in Settings) so they open instantly next time.
 
-Under the hood each drive is an [rclone](https://rclone.org) `nfsmount`: rclone serves the drive over a local NFS connection and macOS mounts it with its own NFS client. No kernel extension (macFUSE) is needed. rclone (MIT licence) is downloaded from rclone.org the first time it's needed and kept in `~/Library/Application Support/MacMod's/Cloud Drives`.
+Under the hood each drive is an [rclone](https://rclone.org) `serve nfs`: rclone serves the drive over a local NFS connection and macOS mounts it with its own NFS client. No kernel extension (macFUSE) is needed. rclone (MIT licence) is downloaded from rclone.org the first time it's needed and kept in `~/Library/Application Support/MacMod's/Cloud Drives`.
 
 ## Setup
 
@@ -27,7 +27,7 @@ Under the hood each drive is an [rclone](https://rclone.org) `nfsmount`: rclone 
 
 ## Google Drive: use your own client ID
 
-Google limits how many new people can sign in through the app that rclone shares with everyone. When it's full, Google shows **"Access blocked: Authorization Error, Error 403: rate_limit_exceeded"**. Your own (free) client ID avoids that and takes about 10 minutes:
+Google Drive needs a client ID of your own. The one rclone used to share with everyone is over Google's limits most of the time (**"Access blocked … rate_limit_exceeded"** or **"Quota exceeded … Requests per minute"**) and [is being retired](https://rclone.org/drive/#making-your-own-client-id). Making your own is free and takes about 10 minutes, once. The same one works for all your Google drives:
 
 1. Go to [console.cloud.google.com](https://console.cloud.google.com) and sign in with your Google account. Create a project when asked (any name, e.g. *Cloud Drives*).
 2. Open [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) and click **Enable**.
@@ -42,7 +42,7 @@ Google limits how many new people can sign in through the app that rclone shares
 
    If Google won't accept that, stay in **Testing**: on the Audience page, under **Test users**, add your own Google address. Everything works the same, but Google makes you sign in again every 7 days.
 5. Go to **Clients** → **Create client**. Application type: **Desktop app**, name: *Cloud Drives*. Click **Create** and keep the window with the **Client ID** and **Client secret** open.
-6. In MacMod's, open **Add Drive…**, pick Google Drive, turn on **Use my own client ID**, paste both and click **Sign In…**.
+6. In MacMod's, open **Add Drive…**, pick Google Drive, paste both and click **Sign In…**. For a drive you already have, choose **⋯** → **Sign In Again…** instead.
 7. Google says *"Google hasn't verified this app"*. That's expected: it's your own app. Click **Advanced** → **Go to Cloud Drives (unsafe)** → **Continue**.
 
 ## Use your own client ID

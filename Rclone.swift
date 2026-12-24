@@ -133,12 +133,35 @@ enum Rclone {
     /// The last meaningful line of rclone's output, without the timestamp and log level.
     static func cleanError(_ text: String) -> String {
         let lines = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        // The number is rclone's own Google project.
+        if text.contains("202264815644") && text.contains("Quota exceeded") {
+            return "Google's limit for the sign-in that rclone shares with everyone is used up. Sign in with your own client ID."
+        }
+        if text.contains("invalid_grant") {
+            return "The sign-in has expired. Choose “Sign In Again…” in the drive's ⋯ menu."
+        }
         let pick = lines.last { $0.contains("ERROR") || $0.contains("CRITICAL") || $0.contains("Failed") } ?? lines.last ?? "rclone failed."
         if let range = pick.range(of: #"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d (ERROR|CRITICAL|NOTICE|INFO) ?: ?"#,
                                   options: .regularExpression) {
             return String(pick[range.upperBound...])
         }
         return pick
+    }
+
+    /// Whether something on this Mac accepts connections on a port.
+    static func isListening(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
     }
 
     /// A TCP port nothing is listening on, for a mount's remote-control API.

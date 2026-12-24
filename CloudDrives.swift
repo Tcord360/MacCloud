@@ -112,6 +112,10 @@ enum CloudProvider: String, Codable, CaseIterable, Identifiable {
                 ProviderField(key: "client_secret", label: "Client secret", isPassword: true)]
     }
 
+    /// rclone's shared Google sign-in is being retired and is over its limit most of the time, so
+    /// Google Drive only works with the user's own.
+    var needsOwnApp: Bool { self == .googleDrive }
+
     /// Step-by-step instructions for making your own client ID.
     var ownAppHelp: URL? {
         guard usesBrowserSignIn else { return nil }
@@ -146,6 +150,13 @@ struct CloudDrive: Codable, Identifiable, Equatable {
     }
 
     var remotePath: String { "\(remote):\(folder)" }
+
+    /// The name of the computer Finder shows this drive under. A colon, comma, slash or bracket
+    /// means something else to the mount command.
+    var deviceName: String {
+        let clean = name.map { ":,/[]".contains($0) ? "-" : $0 }
+        return clean.isEmpty ? "Cloud Drive" : String(clean)
+    }
 }
 
 enum CloudPrefs {
@@ -301,11 +312,7 @@ final class CloudDriveManager: ObservableObject {
         CloudPaths.ensure()
 
         let remote = "macmods_" + UUID().uuidString.prefix(8).lowercased()
-        var args = ["config", "create", remote, provider.rcloneType]
-        for (key, value) in values.sorted(by: { $0.key < $1.key }) {
-            let v = value.trimmingCharacters(in: .whitespaces)
-            if !v.isEmpty { args.append("\(key)=\(v)") }
-        }
+        var args = ["config", "create", remote, provider.rcloneType] + Self.arguments(values)
         if provider.usesBrowserSignIn {
             try await runSignIn(args)
         } else {
@@ -316,11 +323,10 @@ final class CloudDriveManager: ObservableObject {
         let trimmedFolder = folder.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         // Check that the settings work before keeping the drive.
         do {
-            try await Rclone.run(["lsf", "\(remote):\(trimmedFolder)", "--max-depth", "1", "--dirs-only",
-                                  "--contimeout", "15s", "--timeout", "30s", "--low-level-retries", "1", "--retries", "1"])
+            try await check("\(remote):\(trimmedFolder)")
         } catch {
             _ = try? await Rclone.run(["config", "delete", remote])
-            throw RcloneError.failed("Couldn't open the drive: \(error.localizedDescription)")
+            throw error
         }
 
         let drive = CloudDrive(name: cleanName, provider: provider, remote: remote, folder: trimmedFolder)
@@ -369,6 +375,70 @@ final class CloudDriveManager: ObservableObject {
             } catch {
                 cont.resume(throwing: error)
             }
+        }
+    }
+
+    /// Signs in to an existing drive again: the sign-in expired, or it should use another client
+    /// ID. Everything else about the drive stays, including changes still waiting to upload.
+    func signInAgain(_ drive: CloudDrive, values: [String: String]) async throws {
+        // Sign in on a temporary remote, so cancelling leaves the drive as it was.
+        let temporary = "macmods_" + UUID().uuidString.prefix(8).lowercased()
+        do {
+            try await runSignIn(["config", "create", temporary, drive.provider.rcloneType] + Self.arguments(values))
+            try await check("\(temporary):\(drive.folder)")
+            guard let settings = await Self.remotes()[temporary] else { throw RcloneError.failed("The sign-in wasn't saved.") }
+            // The running rclone also saves its sign-in now and then, so stop it first.
+            disconnect(drive)
+            for _ in 0..<160 where releasing[drive.mountPoint.path] != nil {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+            let noOwnApp = ["client_id", "client_secret"].filter { (settings[$0] ?? "").isEmpty }.map { $0 + "=" }
+            try await Rclone.run(["config", "update", drive.remote] + Self.arguments(settings.filter { $0.key != "type" })
+                                 + noOwnApp + ["--non-interactive"])
+        } catch {
+            _ = try? await Rclone.run(["config", "delete", temporary])
+            if drive.keepConnected { connect(drive) }
+            throw error
+        }
+        _ = try? await Rclone.run(["config", "delete", temporary])
+        retryCount[drive.id] = 0
+        setKeepConnected(drive, true)
+    }
+
+    /// The client ID and secret of a drive, or of any drive of this kind, to fill in for the user.
+    func ownApp(for provider: CloudProvider, drive: CloudDrive? = nil) async -> [String: String] {
+        let all = await Self.remotes()
+        let candidates = [drive].compactMap { $0 } + drives.filter { $0.provider == provider }
+        for d in candidates {
+            if let r = all[d.remote], let id = r["client_id"], !id.isEmpty, let secret = r["client_secret"], !secret.isEmpty {
+                return ["client_id": id, "client_secret": secret]
+            }
+        }
+        return [:]
+    }
+
+    /// Everything in rclone.conf, by remote.
+    private static func remotes() async -> [String: [String: String]] {
+        guard let text = try? await Rclone.run(["config", "dump"]), let start = text.firstIndex(of: "{"),
+              let json = try? JSONSerialization.jsonObject(with: Data(text[start...].utf8)) as? [String: [String: Any]]
+        else { return [:] }
+        return json.mapValues { $0.compactMapValues { $0 as? String } }
+    }
+
+    private static func arguments(_ values: [String: String]) -> [String] {
+        values.sorted { $0.key < $1.key }.compactMap { key, value in
+            let v = value.trimmingCharacters(in: .whitespaces)
+            return v.isEmpty ? nil : "\(key)=\(v)"
+        }
+    }
+
+    /// Lists the top folder once, to see whether the settings work.
+    private func check(_ path: String) async throws {
+        do {
+            try await Rclone.run(["lsf", path, "--max-depth", "1", "--dirs-only",
+                                  "--contimeout", "15s", "--timeout", "30s", "--low-level-retries", "3", "--retries", "1"])
+        } catch {
+            throw RcloneError.failed("Couldn't open the drive: \(error.localizedDescription)")
         }
     }
 
@@ -440,8 +510,11 @@ final class CloudDriveManager: ObservableObject {
         }
         // Wait for macOS to show the drive.
         Task {
+            var mountError: String?
             for _ in 0..<120 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
+                guard mounts[drive.id] === mount else { return }
+                mountError = await mount.attach()
                 guard mounts[drive.id] === mount else { return }
                 if MountInfo.isMounted(point.path) {
                     states[drive.id] = .connected
@@ -450,7 +523,7 @@ final class CloudDriveManager: ObservableObject {
                 }
             }
             if mounts[drive.id] === mount, states[drive.id] == .connecting {
-                lost(drive.id, mount, mount.lastError() ?? "The drive didn't appear in time")
+                lost(drive.id, mount, mount.lastError() ?? mountError ?? "The drive didn't appear in time")
             }
         }
     }
@@ -588,11 +661,13 @@ final class CloudDriveManager: ObservableObject {
 
 // MARK: - One mount
 
-/// One `rclone nfsmount` process.
+/// One drive: an `rclone serve nfs` process and the mount that shows it in Finder. Mounting it here
+/// rather than with `rclone nfsmount` lets the drive have a name of its own in Finder's sidebar.
 final class MountProcess: @unchecked Sendable {
     let drive: CloudDrive
     let cacheGB: Int
     let rcPort = Rclone.freePort()
+    let nfsPort = Rclone.freePort()
     var onExit: ((String?) -> Void)?
     private let process = Process()
 
@@ -631,9 +706,8 @@ final class MountProcess: @unchecked Sendable {
         try? FileManager.default.removeItem(at: logFile)
         process.executableURL = CloudPaths.rclone
         process.arguments = [
-            "nfsmount", drive.remotePath, drive.mountPoint.path,
+            "serve", "nfs", drive.remotePath, "--addr", "127.0.0.1:\(nfsPort)",
             "--config", CloudPaths.config.path,
-            "--volname", drive.name,
             // Files live in a local cache while in use: apps read and save at disk speed, and
             // saves that write a temporary file and rename it over the old one (Blender,
             // Office, Photoshop…) work. Changes upload 5 seconds after the file is closed.
@@ -644,8 +718,6 @@ final class MountProcess: @unchecked Sendable {
             "--cache-dir", CloudPaths.cache.path,
             "--nfs-cache-type", "disk",
             "--dir-cache-time", "1m",
-            // NFS locks over the local connection aren't supported; macOS keeps them locally.
-            "--option", "locallocks",
             "--rc", "--rc-addr", "127.0.0.1:\(rcPort)", "--rc-no-auth",
             "--log-file", logFile.path, "--log-level", "NOTICE",
         ]
@@ -660,6 +732,31 @@ final class MountProcess: @unchecked Sendable {
         try? "\(process.processIdentifier)".write(to: pidFile, atomically: true, encoding: .utf8)
     }
 
+    /// Mounts the drive if rclone is ready for it. Returns what went wrong, if anything.
+    func attach() async -> String? {
+        await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
+            Thread.detachNewThread { done.resume(returning: self.mountNow()) }
+        }
+    }
+
+    private func mountNow() -> String? {
+        let point = drive.mountPoint.path
+        guard process.isRunning, !MountInfo.isMounted(point), Rclone.isListening(nfsPort) else { return nil }
+        var options = ["port=\(nfsPort)", "mountport=\(nfsPort)", "tcp",
+                       // Locks over the local connection aren't supported; macOS keeps them itself.
+                       "locallocks"]
+        // With "localhost", mount_nfs connects to this Mac whatever name the server is given, and
+        // Finder shows that name. Older versions of macOS don't know the option.
+        options.append("localhost")
+        var result = Self.run("/sbin/mount", ["-t", "nfs", "-o", options.joined(separator: ","), "\(drive.deviceName):/", point], limit: 20)
+        if !MountInfo.isMounted(point), process.isRunning {
+            options.removeLast()
+            result = Self.run("/sbin/mount", ["-t", "nfs", "-o", options.joined(separator: ","), "localhost:/", point], limit: 20)
+        }
+        guard MountInfo.isMounted(point) else { return result }
+        return nil
+    }
+
     /// Unmounts the drive and stops rclone on a thread of its own, so it also gets done while
     /// the app is quitting. Calls `done` there once both are gone, or after 40 seconds or so.
     func close(_ done: @escaping @Sendable () -> Void) {
@@ -671,9 +768,9 @@ final class MountProcess: @unchecked Sendable {
 
     private func shutDown() {
         let point = drive.mountPoint.path
-        // Unmount before stopping rclone: told to stop first, it would unmount with diskutil, which
-        // looks inside the drive. That hangs when the drive is dead, and makes macOS ask for
-        // permission. Changes not uploaded yet stay in the cache for next time.
+        // Unmount before stopping rclone, so no app is left waiting for a drive that stopped
+        // answering. Not with diskutil: it looks inside the drive first, which hangs when the drive
+        // is dead and makes macOS ask for permission. Changes not uploaded yet stay in the cache for next time.
         let started = Date()
         var askedToStop: Date?
         while Date().timeIntervalSince(started) < 40 {
@@ -708,12 +805,24 @@ final class MountProcess: @unchecked Sendable {
         _ = rmdir(point)
     }
 
-    /// Runs a tool, but gives up waiting for it after `limit` seconds.
-    private static func run(_ path: String, _ arguments: [String], limit: TimeInterval) {
-        guard let p = try? Process.run(URL(fileURLWithPath: path), arguments: arguments) else { return }
+    /// Runs a tool, but gives up waiting for it after `limit` seconds. Returns what it printed.
+    @discardableResult
+    private static func run(_ path: String, _ arguments: [String], limit: TimeInterval) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = arguments
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return error.localizedDescription }
         let deadline = Date().addingTimeInterval(limit)
         while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { p.terminate() }
+        guard !p.isRunning else {
+            p.terminate()
+            return "\((path as NSString).lastPathComponent) took too long"
+        }
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func lastError() -> String? {
