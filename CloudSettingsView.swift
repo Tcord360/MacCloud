@@ -5,23 +5,25 @@ import SwiftUI
 struct CloudSettingsView: View {
     @ObservedObject var manager: CloudDriveManager
     @State private var form: DriveForm?
+    @State private var googleAccounts: [GoogleApp.Account] = []
 
     var body: some View {
         Form {
             Section {
-                LabeledContent("Status", value: manager.statusText)
+                LabeledContent("Status", value: manager.drives.isEmpty && !googleAccounts.isEmpty ? "Google Drive, through Google's app" : manager.statusText)
                 Text("Drives appear in Finder under Locations and in your home folder under “Cloud Drives”. Open files from there in any app and just save: changes upload a few seconds after the file is closed.")
                     .font(.callout).foregroundStyle(.secondary)
             }
 
             Section {
-                if manager.drives.isEmpty {
+                if manager.drives.isEmpty && googleAccounts.isEmpty {
                     Text("No drives yet. Add Dropbox, Google Drive, OneDrive or a network share.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(manager.drives) { drive in
                     DriveRow(manager: manager, drive: drive) { form = .signIn(drive) }
                 }
+                ForEach(googleAccounts) { GoogleAccountRow(account: $0) }
                 Button {
                     form = .add
                 } label: {
@@ -63,6 +65,10 @@ struct CloudSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { googleAccounts = GoogleApp.accounts() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            googleAccounts = GoogleApp.accounts()
+        }
         // Adding a drive takes over this page instead of opening a sheet, so there is no second
         // window that can end up behind this one. As an overlay it can't change the page's size,
         // which the Settings window takes over from the form.
@@ -78,6 +84,26 @@ struct CloudSettingsView: View {
 private enum DriveForm: Equatable {
     case add
     case signIn(CloudDrive)
+}
+
+/// A Google account connected in Google's own app.
+private struct GoogleAccountRow: View {
+    let account: GoogleApp.Account
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Image(systemName: CloudProvider.googleDrive.symbol)
+                .frame(width: 20)
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Google Drive").font(.headline)
+                Text("\(account.email) · through Google's app")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Open in Finder") { NSWorkspace.shared.open(account.folder) }
+        }
+    }
 }
 
 private struct DriveRow: View {
@@ -164,6 +190,7 @@ private struct DriveFormView: View {
     @State private var nameEdited = false
     @State private var loaded = false
     @State private var useOwnApp = false
+    @State private var useGoogleApp = true
     @State private var values: [String: String] = [:]
     @State private var folder = ""
     @State private var working = false
@@ -195,6 +222,18 @@ private struct DriveFormView: View {
                                     fillInOwnApp()
                                 }
                             }
+                            if provider == .googleDrive {
+                                GridRow {
+                                    label("Connect with")
+                                    Picker("Connect with", selection: $useGoogleApp) {
+                                        Text("Google's own app (easiest)").tag(true)
+                                        Text("My own client ID").tag(false)
+                                    }
+                                    .labelsHidden()
+                                }
+                            }
+                        }
+                        if existing == nil && !throughGoogleApp {
                             GridRow {
                                 label("Name in Finder")
                                 TextField("", text: $name, prompt: Text("e.g. My Dropbox"))
@@ -223,7 +262,7 @@ private struct DriveFormView: View {
                                 TextField("", text: $folder, prompt: Text(provider.folderPlaceholder))
                             }
                         }
-                        if provider.usesBrowserSignIn {
+                        if provider.usesBrowserSignIn && !throughGoogleApp {
                             GridRow {
                                 Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
                                 HStack {
@@ -257,11 +296,18 @@ private struct DriveFormView: View {
                     .padding([.top, .horizontal], 20)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        if provider.usesBrowserSignIn {
+                        if throughGoogleApp {
+                            Text(GoogleApp.isInstalled
+                                 ? "Open Google Drive and sign in with your Google account. To add another account, click its menu bar icon, then your profile picture."
+                                 : "Google's free app puts your Drive in Finder, and you can open and save files there from any app. Download it, install it and sign in with your Google account.")
+                                .font(.callout).foregroundStyle(.secondary)
+                            Text("Your drive then appears in Finder under Locations and in the list here. Google's app looks after uploads, so it needs to be running.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        } else if provider.usesBrowserSignIn {
                             Text("Your browser opens to sign in to \(provider.label). MacMod's never sees your password.")
                                 .font(.callout).foregroundStyle(.secondary)
                             if provider.needsOwnApp {
-                                Text("The sign-in that rclone used to share with everyone is over Google's limit and is being retired, so Google Drive needs your own client ID. It's free and takes about 10 minutes, once: follow “How to get one”. For more Google drives it's filled in for you.")
+                                Text("Your own client ID is free and takes about 10 minutes, once: follow “How to get one”. For more Google drives it's filled in for you.")
                                     .font(.callout).foregroundStyle(.secondary)
                             }
                         }
@@ -296,9 +342,17 @@ private struct DriveFormView: View {
                     close()
                 }
                 .keyboardShortcut(.cancelAction)
-                Button(provider.usesBrowserSignIn ? "Sign In…" : "Add") { add() }
+                if throughGoogleApp {
+                    Button(GoogleApp.isInstalled ? "Open Google Drive" : "Download…") {
+                        GoogleApp.openOrDownload()
+                        close()
+                    }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(working || !canAdd)
+                } else {
+                    Button(provider.usesBrowserSignIn ? "Sign In…" : "Add") { add() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working || !canAdd)
+                }
             }
             .padding()
         }
@@ -322,6 +376,8 @@ private struct DriveFormView: View {
         return nil
     }
 
+    private var throughGoogleApp: Bool { existing == nil && provider == .googleDrive && useGoogleApp }
+
     /// Fills in the client ID this drive, or another drive of the same service, already uses.
     private func fillInOwnApp() {
         let provider = provider
@@ -331,6 +387,7 @@ private struct DriveFormView: View {
             guard !app.isEmpty, self.provider == provider, (values["client_id"] ?? "").isEmpty else { return }
             values.merge(app) { _, new in new }
             useOwnApp = true
+            useGoogleApp = false
         }
     }
 

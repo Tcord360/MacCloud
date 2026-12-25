@@ -131,6 +131,43 @@ enum CloudProvider: String, Codable, CaseIterable, Identifiable {
     var folderRequired: Bool { self == .smb }
 }
 
+// MARK: - Google's own app
+
+/// Google Drive for desktop. It signs in without a client ID and puts each account in Finder by
+/// itself, so Cloud Drives only helps to set it up and shows its accounts.
+enum GoogleApp {
+    struct Account: Identifiable, Equatable {
+        let email: String
+        let folder: URL
+        var id: String { email }
+    }
+
+    private static let bundleID = "com.google.drivefs"
+    private static let download = URL(string: "https://dl.google.com/drive-file-stream/GoogleDrive.dmg")!
+
+    static var isInstalled: Bool { appURL != nil }
+    private static var appURL: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) }
+
+    static func openOrDownload() {
+        if let appURL {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(download)
+        }
+    }
+
+    /// The signed-in accounts: macOS keeps each one in ~/Library/CloudStorage/GoogleDrive-<email>.
+    static func accounts() -> [Account] {
+        guard isInstalled else { return [] }
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage", isDirectory: true)
+        let prefix = "GoogleDrive-"
+        return ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])
+            .filter { $0.hasPrefix(prefix) }
+            .sorted()
+            .map { Account(email: String($0.dropFirst(prefix.count)), folder: root.appendingPathComponent($0, isDirectory: true)) }
+    }
+}
+
 // MARK: - Drives
 
 struct CloudDrive: Codable, Identifiable, Equatable {

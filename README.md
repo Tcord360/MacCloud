@@ -22,12 +22,17 @@ Under the hood each drive is an [rclone](https://rclone.org) `serve nfs`: rclone
 1. In MacMod's Settings, open **Cloud Drives**.
 2. Click **Download rclone** (about 25 MB, once).
 3. Click **Add Drive…**, pick a service and give the drive a name.
-   - Dropbox, Google Drive, OneDrive, Box and pCloud: your browser opens to sign in. MacMod's never sees your password.
+   - Dropbox, OneDrive, Box and pCloud: your browser opens to sign in. MacMod's never sees your password.
+   - Google Drive: see [below](#google-drive-the-easy-way).
    - Network storage: type the server, user name and password. For SMB, type the share name (e.g. `Media`) as the Share.
+
+## Google Drive: the easy way
+
+In **Add Drive…**, pick Google Drive and leave **Google's own app** selected. MacMod's downloads Google's free app; install it and sign in with your Google account. Your drive then appears in Finder under Locations, and in Cloud Drives' list. You can add up to 4 accounts.
 
 ## Google Drive: use your own client ID
 
-Google Drive needs a client ID of your own. The one rclone used to share with everyone is over Google's limits most of the time (**"Access blocked … rate_limit_exceeded"** or **"Quota exceeded … Requests per minute"**) and [is being retired](https://rclone.org/drive/#making-your-own-client-id). Making your own is free and takes about 10 minutes, once. The same one works for all your Google drives:
+To connect Google Drive without Google's app, you need a client ID of your own. The one rclone used to share with everyone is over Google's limits most of the time (**"Access blocked … rate_limit_exceeded"** or **"Quota exceeded … Requests per minute"**) and [is being retired](https://rclone.org/drive/#making-your-own-client-id). Making your own is free and takes about 10 minutes, once. The same one works for all your Google drives:
 
 1. Go to [console.cloud.google.com](https://console.cloud.google.com) and sign in with your Google account. Create a project when asked (any name, e.g. *Cloud Drives*).
 2. Open [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) and click **Enable**.
@@ -42,7 +47,7 @@ Google Drive needs a client ID of your own. The one rclone used to share with ev
 
    If Google won't accept that, stay in **Testing**: on the Audience page, under **Test users**, add your own Google address. Everything works the same, but Google makes you sign in again every 7 days.
 5. Go to **Clients** → **Create client**. Application type: **Desktop app**, name: *Cloud Drives*. Click **Create** and keep the window with the **Client ID** and **Client secret** open.
-6. In MacMod's, open **Add Drive…**, pick Google Drive, paste both and click **Sign In…**. For a drive you already have, choose **⋯** → **Sign In Again…** instead.
+6. In MacMod's, open **Add Drive…**, pick Google Drive, choose **My own client ID**, paste both and click **Sign In…**. For a drive you already have, choose **⋯** → **Sign In Again…** instead.
 7. Google says *"Google hasn't verified this app"*. That's expected: it's your own app. Click **Advanced** → **Go to Cloud Drives (unsafe)** → **Continue**.
 
 ## Use your own client ID
